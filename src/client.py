@@ -8,7 +8,7 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from icalendar import Calendar as ICal, Event, Todo, vCalAddress, vText
@@ -84,6 +84,33 @@ def _to_dav_datetime(value: str, field: str = "datetime") -> str:
 def _to_date(value: str, field: str = "datetime") -> str:
     """Return the calendar date as written in the supplied offset."""
     return _parse_iso_datetime(value, field).strftime("%Y-%m-%d")
+
+
+def _parse_date_only(value: str, field: str = "date") -> dt.date:
+    """Parse an ISO 8601 calendar date (YYYY-MM-DD); reject datetime/epoch input."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid {field}: expected an ISO 8601 date string, got {type(value).__name__}. "
+            "Use ISO 8601 date format (2026-06-22)."
+        )
+    text = value.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(
+            f"Invalid {field}: {value!r} is not a date-only ISO 8601 value. "
+            "Use ISO 8601 date format (2026-06-22)."
+        )
+    try:
+        return dt.date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid {field}: {value!r} is not a valid ISO 8601 date. "
+            "Use ISO 8601 date format (2026-06-22)."
+        ) from exc
+
+
+def _to_date_only(value: str, field: str = "date") -> str:
+    """Validate and return an ISO 8601 date-only (YYYY-MM-DD) string."""
+    return _parse_date_only(value, field).isoformat()
 
 
 def _to_epoch(value: str, field: str = "datetime") -> int:
@@ -169,6 +196,8 @@ COMMON_FIELDS: dict[str, set[str] | None] = {
 
 
 class NextcloudClient:
+    _URL_FIELD_NAMES = {"url", "resourceUrl", "link", "downloadUrl"}
+
     def __init__(self, base_url: Optional[str] = None):
         self.base_url = (base_url or os.getenv("NEXTCLOUD_BASE_URL", "")).rstrip("/")
         if not self.base_url:
@@ -176,6 +205,48 @@ class NextcloudClient:
                 "NEXTCLOUD_BASE_URL required. Set NEXTCLOUD_BASE_URL env var "
                 "or pass base_url."
             )
+        parsed_base = urlparse(self.base_url)
+        if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+            raise ValueError(
+                "NEXTCLOUD_BASE_URL must include an http:// or https:// scheme and host, "
+                f"got {self.base_url!r}."
+            )
+        public_url = (os.getenv("NEXTCLOUD_PUBLIC_URL") or self.base_url).strip().rstrip("/")
+        parsed_public = urlparse(public_url)
+        if parsed_public.scheme not in ("http", "https") or not parsed_public.netloc:
+            raise ValueError(
+                "NEXTCLOUD_PUBLIC_URL must include an http:// or https:// scheme and host, "
+                f"got {public_url!r}."
+            )
+        self.public_url = public_url
+        # Internal URL prefixes rewritten to NEXTCLOUD_PUBLIC_URL in responses.
+        origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+        prefixes = {self.base_url, origin}
+        if parsed_base.hostname:
+            prefixes.add(f"{parsed_base.scheme}://{parsed_base.hostname}")
+            if parsed_base.port and parsed_base.port not in (80, 443):
+                prefixes.add(f"{parsed_base.scheme}://{parsed_base.hostname}:{parsed_base.port}")
+        self._internal_prefixes = sorted(prefixes, key=len, reverse=True)
+
+    def _rewrite_url_string(self, value: str, field_name: str = "") -> str:
+        for prefix in self._internal_prefixes:
+            if value.startswith(prefix):
+                return self.public_url + value[len(prefix):]
+        if field_name in self._URL_FIELD_NAMES and value.startswith("/"):
+            return self.public_url + value
+        return value
+
+    def _rewrite_urls(self, value: Any, field_name: str = "") -> Any:
+        if isinstance(value, dict):
+            return {
+                key: self._rewrite_urls(item, str(key))
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [self._rewrite_urls(item, field_name) for item in value]
+        if isinstance(value, str):
+            return self._rewrite_url_string(value, field_name)
+        return value
 
     @staticmethod
     def extract_username(api_key: str) -> str:
@@ -325,8 +396,8 @@ class NextcloudClient:
         if ct.startswith("application/json") or ct.startswith("text/json"):
             data = response.json()
             if is_ocs:
-                return self._unwrap_ocs(data, is_raw_json)
-            return data
+                return self._rewrite_urls(self._unwrap_ocs(data, is_raw_json))
+            return self._rewrite_urls(data)
         if ct.startswith("text/") or ct.startswith("application/xml") or ct.startswith("application/octet-stream"):
             return {"text": response.text, "content_type": ct, "status": response.status_code}
         return {"content": response.content, "content_type": ct, "status": response.status_code}
@@ -848,7 +919,7 @@ class NextcloudClient:
     def _normalize_share_expiry(payload: dict[str, Any]) -> dict[str, Any]:
         payload = dict(payload)
         if payload.get("expireDate"):
-            payload["expireDate"] = _to_date(payload["expireDate"], "expire_date")
+            payload["expireDate"] = _to_date_only(payload["expireDate"], "expire_date")
         return payload
 
     async def delete_share(self, share_id: int, api_key: str = None, include_all_fields: bool = False) -> Any:
@@ -859,7 +930,22 @@ class NextcloudClient:
     # =========================================================================
 
     async def get_user_status(self, api_key: str = None, include_all_fields: bool = False) -> Any:
-        data = await self.get("/ocs/v2.php/apps/user_status/api/v1/user_status", api_key)
+        try:
+            data = await self.get("/ocs/v2.php/apps/user_status/api/v1/user_status", api_key)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            # Nextcloud returns 404 until the user has set a status once; expose
+            # the implicit default status instead of an error.
+            user = self.extract_username(api_key) if api_key else ""
+            data = {
+                "userId": user,
+                "status": "online",
+                "icon": "",
+                "messageId": None,
+                "message": None,
+                "clearAt": None,
+            }
         return self._filter_fields(data, "user_status", include_all_fields)
 
     async def set_status(self, status_type: str, api_key: str = None, include_all_fields: bool = False) -> Any:
@@ -1596,9 +1682,11 @@ class NextcloudClient:
         if summary is not None:
             component["SUMMARY"] = summary
         if dtstart:
-            component["DTSTART"] = _to_utc_datetime(dtstart)
+            component.pop("DTSTART", None)
+            component.add("dtstart", _to_utc_datetime(dtstart))
         if dtend:
-            component["DTEND"] = _to_utc_datetime(dtend)
+            component.pop("DTEND", None)
+            component.add("dtend", _to_utc_datetime(dtend))
         if description is not None:
             if description:
                 component["DESCRIPTION"] = description
@@ -2148,7 +2236,7 @@ class NextcloudClient:
     # Domain: Notes (Custom API)
     # =========================================================================
 
-    async def list_notes(self, api_key: str = None, category: str = "",
+    async def notes_list(self, api_key: str = None, category: str = "",
                          include_all_fields: bool = False) -> Any:
         params = {}
         if category:
@@ -2454,10 +2542,79 @@ class NextcloudClient:
     async def mail_save_draft(self, account_id: int, subject: str, body: str,
                               to: str, cc: str = "", bcc: str = "",
                               api_key: str = None, include_all_fields: bool = False) -> Any:
-        data = await self.post(f"/index.php/apps/mail/api/accounts/{account_id}/draft",
-                              api_key, is_ocs=True, is_raw_json=True,
-                              json={"subject": subject, "body": body, "to": to, "cc": cc, "bcc": bcc})
-        return self._filter_fields(data, "mail_message", include_all_fields)
+        payload = {
+            "accountId": account_id,
+            "subject": subject,
+            "bodyPlain": body,
+            "bodyHtml": None,
+            "editorBody": None,
+            "isHtml": False,
+            "to": [{"label": to, "email": to}] if to else [],
+            "cc": [{"label": cc, "email": cc}] if cc else [],
+            "bcc": [{"label": bcc, "email": bcc}] if bcc else [],
+            "attachments": [],
+        }
+        try:
+            created = await self.post(
+                "/index.php/apps/mail/api/drafts", api_key,
+                is_ocs=True, is_raw_json=True, json=payload,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (404, 405):
+                raise
+            # Mail app 5.x stored drafts directly in the IMAP Drafts folder.
+            data = await self.post(
+                f"/index.php/apps/mail/api/accounts/{account_id}/draft",
+                api_key, is_ocs=True, is_raw_json=True,
+                json={"subject": subject, "body": body, "to": to, "cc": cc, "bcc": bcc},
+            )
+            return self._filter_fields(data, "mail_message", include_all_fields)
+
+        local = created.get("data", created) if isinstance(created, dict) else created
+        local_id = local.get("id") if isinstance(local, dict) else None
+        if local_id is not None:
+            # Mail app 6.x keeps new drafts in a local store; move the draft to
+            # the account's IMAP Drafts folder so it is visible to the other
+            # mail tools (list_messages/get_message/set_message_flags/move_message).
+            await self.post(
+                f"/index.php/apps/mail/api/drafts/move/{local_id}",
+                api_key, is_ocs=True, is_raw_json=True,
+            )
+            drafts_box = None
+            try:
+                boxes = await self.mail_list_mailboxes(account_id, api_key, True)
+                for box in boxes if isinstance(boxes, list) else []:
+                    uses = box.get("specialUse") or []
+                    if isinstance(uses, str):
+                        uses = [uses]
+                    if "drafts" in uses:
+                        drafts_box = box
+                        break
+            except Exception:
+                drafts_box = None
+            if drafts_box:
+                mailbox_id = drafts_box.get("databaseId")
+                try:
+                    await self.post(
+                        f"/index.php/apps/mail/api/mailboxes/{mailbox_id}/sync",
+                        api_key, is_ocs=True, is_raw_json=True,
+                        params={"init": "true"},
+                    )
+                    for _ in range(6):
+                        messages = await self.mail_list_messages(
+                            account_id, mailbox_id, api_key, 50, True,
+                        )
+                        matches = [
+                            item for item in (messages if isinstance(messages, list) else [])
+                            if isinstance(item, dict) and item.get("subject") == subject
+                        ]
+                        if matches:
+                            message = max(matches, key=lambda item: item.get("databaseId", 0))
+                            return self._filter_fields(message, "mail_message", include_all_fields)
+                        await asyncio.sleep(0.5)
+                except Exception:
+                    pass
+        return self._filter_fields(local, "mail_message", include_all_fields)
 
     async def mail_set_message_flags(self, account_id: int, message_id: int,
                                      seen: bool = None, flagged: bool = None,

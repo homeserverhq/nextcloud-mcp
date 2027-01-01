@@ -234,6 +234,7 @@ def files_folders_favorites_reminders(s: Scenario) -> None:
                 f"names: {[item.get('displayname') for item in items]}",
             ))
     fid = _file_id(items, "hello.txt")
+    s.own(fid)
     s.check("file id is exposed as an integer-compatible value",
             lambda: require(str(fid).isdigit(), fid))
 
@@ -280,8 +281,21 @@ def files_folders_favorites_reminders(s: Scenario) -> None:
     direct_call = s.call("direct download URL", "get_direct_download_url",
                          {"file_id": fid})
     url = direct_call.data.get("url")
-    s.check("direct download returns a URL",
-            lambda: require(isinstance(url, str) and url.startswith("http"), url))
+    import os
+    from urllib.parse import urlparse
+    public = os.getenv("NEXTCLOUD_PUBLIC_URL", "").strip().rstrip("/")
+    base = os.getenv("NEXTCLOUD_BASE_URL", "").strip().rstrip("/")
+    expected_origin = public or base
+    s.check("direct download returns a client-facing URL",
+            lambda: require(
+                isinstance(url, str) and expected_origin and url.startswith(expected_origin),
+                f"expected origin {expected_origin!r}, got {url!r}",
+            ))
+    if public and base and public != base:
+        base_host = urlparse(base).netloc
+        s.check("direct download URL hides the internal host",
+                lambda: require(base_host not in url,
+                                f"internal host {base_host!r} leaked: {url!r}"))
 
     def _fetch_direct():
         # The tool intentionally returns the public URL. Inside the audit
@@ -296,7 +310,7 @@ def files_folders_favorites_reminders(s: Scenario) -> None:
 
     s.check("direct download URL serves the file content", _fetch_direct)
 
-    due_local = "2026-12-15T15:00:00-06:00"
+    due_local = "2030-12-15T15:00:00-06:00"
     s.call("set reminder", "set_file_reminder",
            {"file_id": fid, "due_date": due_local})
     s.cleanup("delete_file_reminder", {"file_id": fid}, "cleanup file reminder")
@@ -307,7 +321,7 @@ def files_folders_favorites_reminders(s: Scenario) -> None:
             require(False, f"no dueDate: {reminder_call.data}"))
     s.check("reminder due date keeps the correct instant",
             lambda: require(
-                str(reminder_call.data.get("dueDate", "")).startswith("2026-12-15T21:00:00"),
+                str(reminder_call.data.get("dueDate", "")).startswith("2030-12-15T21:00:00"),
                 reminder_call.data,
             ))
     s.call("delete reminder", "delete_file_reminder", {"file_id": fid})
@@ -458,17 +472,21 @@ def collections_readonly(s: Scenario) -> None:
                     and get_call.data.get("name") == first.get("name"),
                     get_call.data,
                 ))
+    else:
+        s.expect_error("get_collection_by_id unknown id reports not-found",
+                       "get_collection_by_id", {"id": 999999999})
 
     by_resource = s.call("collections by resource", "list_collections_by_resource",
-                         {"resource_type": "file", "resource_id": fid})
+                         {"resource_type": "file", "resource_id": str(fid)})
     by_resource_items = s.items("collections by resource returns items", by_resource)
     s.check("a file with no collections returns an empty list",
             lambda: require(by_resource_items == [], f"got {by_resource_items}"))
 
     s.skip(
         "create_collection",
-        "skipped: Nextcloud exposes no delete endpoint for collections and the "
-        "MCP has no delete_collection tool, so creating one would leave residue",
+        "create_collection",
+        "Nextcloud exposes no delete endpoint for collaboration collections and "
+        "the MCP has no delete_collection tool, so creating one would leave residue",
     )
 
 

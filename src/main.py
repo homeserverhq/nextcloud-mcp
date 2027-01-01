@@ -12,7 +12,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, BeforeValidator
 from toon_mcp import json_to_toon
 
-from .client import ISO_8601_HINT, NextcloudClient, _to_date
+from .client import ISO_8601_HINT, NextcloudClient, _to_date, _to_date_only
 
 _current_user_token: ContextVar[Optional[str]] = ContextVar("current_user_token", default=None)
 
@@ -38,6 +38,8 @@ def _optional_iso_string(value: Any) -> Optional[str]:
 
 ISODateTime = Annotated[str, BeforeValidator(_require_iso_string)]
 OptionalISODateTime = Annotated[Optional[str], BeforeValidator(_optional_iso_string)]
+ISODate = Annotated[str, BeforeValidator(_require_iso_string)]
+OptionalISODate = Annotated[Optional[str], BeforeValidator(_optional_iso_string)]
 
 
 class AuthMiddleware:
@@ -563,7 +565,7 @@ async def create_share(
     share_with: str,
     permissions: str = "read",
     password: str = "",
-    expire_date: ISODateTime = "",
+    expire_date: ISODate = "",
     ctx: Context = None
 ) -> dict[str, Any]:
     """Create a new share.
@@ -574,7 +576,7 @@ async def create_share(
         share_with: User/group ID to share with.
         permissions: read, update, create, delete, share, or all. Defaults to read.
         password: Password for link shares.
-        expire_date: ISO 8601 format (2026-06-22T15:00:00-04:00).
+        expire_date: ISO 8601 date format (2026-06-22).
     """
     share_type_map = {"user": 0, "group": 1, "public": 3, "federated": 6, "circle": 7}
     perm_map = {"read": 1, "update": 2, "create": 4, "delete": 8, "share": 16, "all": 31}
@@ -596,7 +598,7 @@ async def update_share(
     id: int,
     permissions: Optional[str] = None,
     password: Optional[str] = None,
-    expire_date: OptionalISODateTime = None,
+    expire_date: OptionalISODate = None,
     ctx: Context = None
 ) -> dict[str, Any]:
     """Update an existing share.
@@ -605,13 +607,13 @@ async def update_share(
         id: ID of the share to update. Get this from list_all_shares().
         permissions: read, update, create, delete, share, or all.
         password: New password for link shares.
-        expire_date: ISO 8601 format (2026-06-22T15:00:00-04:00).
+        expire_date: ISO 8601 date format (2026-06-22).
     """
     perm_map = {"read": 1, "update": 2, "create": 4, "delete": 8, "share": 16, "all": 31}
     if permissions is not None:
         permissions = perm_map[permissions]
     params = UpdateShareParam(id=id, permissions=permissions, password=password, expireDate=expire_date)
-    return await get_client().update_share(id, params.model_dump(exclude_defaults=True), get_user_token(), ALLOW_ALL_AGGREGATE)
+    return await get_client().update_share(id, params.model_dump(exclude_defaults=True, exclude={"id"}), get_user_token(), ALLOW_ALL_AGGREGATE)
 
 
 @mcp.tool(tags={"basic", "nextcloud"}, annotations=ToolAnnotations(title="Delete Share", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
@@ -689,7 +691,7 @@ async def set_custom_message(
 
 
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Clear Message", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-async def clear_message(ctx: Context) -> dict[str, Any]:
+async def clear_message(ctx: Context = None) -> dict[str, Any]:
     """Clear the current status message."""
     result = await get_client().clear_message(get_user_token(), ALLOW_ALL_AGGREGATE)
     return {"status": "cleared", "result": result}
@@ -744,8 +746,8 @@ async def get_ooo(
 
 @mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Set Ooo", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def set_ooo(
-    first_day: ISODateTime,
-    last_day: ISODateTime,
+    first_day: ISODate,
+    last_day: ISODate,
     status: str,
     message: str,
     ctx: Context = None
@@ -753,13 +755,13 @@ async def set_ooo(
     """Set out-of-office settings.
 
     Args:
-        first_day: ISO 8601 format (2026-06-22T15:00:00-04:00).
-        last_day: ISO 8601 format (2026-06-22T15:00:00-04:00).
+        first_day: ISO 8601 date format (2026-06-22).
+        last_day: ISO 8601 date format (2026-06-22).
         status: OOO status message.
         message: Long OOO message.
     """
-    first_day_str = _to_date(first_day, "first_day")
-    last_day_str = _to_date(last_day, "last_day")
+    first_day_str = _to_date_only(first_day, "first_day")
+    last_day_str = _to_date_only(last_day, "last_day")
     params = SetOOOParam(firstDay=first_day_str, lastDay=last_day_str, status=status, message=message)
     user_id = NextcloudClient.extract_username(get_user_token() or "")
     return await get_client().set_ooo(user_id, params.model_dump(exclude_defaults=True), get_user_token(), ALLOW_ALL_AGGREGATE)
@@ -781,7 +783,7 @@ async def clear_ooo(
     return {"success": True, "data": data}
 
 
-@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="List Upcoming Items", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="List Upcoming Events", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def list_upcoming_events(
     from_date: ISODateTime = "",
     to_date: ISODateTime = "",
@@ -803,11 +805,11 @@ async def list_upcoming_events(
         location: Case-insensitive filter on calendar event location (returns events only).
         limit: Maximum items returned. Defaults to 50. Use 0 for no limit.
         include_deck: Include Deck cards with due dates. Defaults to True.
-        include_all_fields: Include item descriptions. Default False.
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
     data = await get_client().get_upcoming_items(
         get_user_token(), from_date, to_date, location, limit,
-        include_deck, include_all_fields,
+        include_deck, include_all_fields if ALLOW_ALL_AGGREGATE else False,
     )
     items = data.get("items", [])
     result: dict[str, Any] = {
@@ -847,6 +849,7 @@ async def get_direct_download_url(
 
 @mcp.tool(tags={"basic", "nextcloud"}, annotations=ToolAnnotations(title="List All Folders", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def list_all_folders(
+    include_all_fields: bool = False,
     ctx: Context = None
 ) -> dict[str, Any]:
     """START HERE for file navigation. Shows the full folder hierarchy
@@ -857,8 +860,11 @@ async def list_all_folders(
     folder, or search_files to find files by name.
 
     Returns the complete folder tree so you can see every folder.
+
+    Args:
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().get_folder_tree(get_user_token(), depth=10, path="", include_all_fields=False)
+    data = await get_client().get_folder_tree(get_user_token(), depth=10, path="", include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False)
     if not data:
         return {"status": "empty", "message": "No folders found."}
     return {"status": "success", "message": "Complete folder structure loaded.", "tree": json_to_toon(data), "next_steps": "Use list_folder_contents(path='FOLDER') to see files inside a folder, or search_files to find files by name."}
@@ -893,7 +899,7 @@ async def search_collections(
         limit: Maximum results. Defaults to 50.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().search_collections(search, get_user_token(), limit, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().search_collections(search, get_user_token(), limit, include_all_fields)
     return {"items": json_to_toon(data)}
 
 
@@ -914,7 +920,7 @@ async def search_collections_raw(
 @mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="List Collections By Resource", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def list_collections_by_resource(
     resource_type: str,
-    resource_id: str | int,
+    resource_id: str,
     include_all_fields: bool = False,
     ctx: Context = None
 ) -> dict[str, Any]:
@@ -932,7 +938,7 @@ async def list_collections_by_resource(
 @mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Create Collection", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 async def create_collection(
     resource_type: str = "file",
-    resource_id: str | int = "",
+    resource_id: str = "",
     name: str = "",
     ctx: Context = None
 ) -> dict[str, Any]:
@@ -1027,7 +1033,7 @@ async def search(
         cursor: Pagination cursor.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().search(provider_id, term, get_user_token(), limit, cursor, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().search(provider_id, term, get_user_token(), limit, cursor, include_all_fields)
     return {"results": json_to_toon(data)}
 
 
@@ -1126,10 +1132,10 @@ async def search_files(
     """
     tokens = _tokenize(query)
     if len(tokens) <= 1:
-        data = await get_client().webdav_search_files(query, get_user_token(), limit, mime_type, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+        data = await get_client().webdav_search_files(query, get_user_token(), limit, mime_type, include_all_fields)
         msg = ""
     else:
-        search_fn = lambda t: get_client().webdav_search_files(t, get_user_token(), limit, mime_type, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+        search_fn = lambda t: get_client().webdav_search_files(t, get_user_token(), limit, mime_type, include_all_fields)
         data, msg = await _multi_token_search(search_fn, query, id_key="attributes.fileId")
     if not data:
         return {"status": "empty", "message": f"The entire file structure was searched and no files or folders matching '{query}' were found. Your search query might be misspelled or incomplete.", "next_steps": "Try different terms or use list_all_folders to browse folders."}
@@ -1411,7 +1417,7 @@ async def get_notification(
     return await get_client().get_notification(id, get_user_token(), include_all_fields)
 
 
-@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Delete Notification", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Delete Notification", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def delete_notification(
     id: int,
     ctx: Context = None
@@ -1427,8 +1433,8 @@ async def delete_notification(
     return result
 
 
-@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Delete All Notifications", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-async def delete_all_notifications(ctx: Context) -> dict[str, Any]:
+@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Delete All Notifications", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+async def delete_all_notifications(ctx: Context = None) -> dict[str, Any]:
     """Delete all notifications."""
     result = await get_client().delete_all_notifications(get_user_token())
     if isinstance(result, list):
@@ -1555,7 +1561,7 @@ async def update_calendar(
     return {"status": "updated", "result": result}
 
 
-@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Delete Calendar", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Delete Calendar", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def delete_calendar(
     calendar_uri: str,
     ctx: Context = None
@@ -1722,7 +1728,7 @@ async def delete_event(
     return await get_client().delete_event(calendar_uri, event_uid, get_user_token())
 
 
-@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Create Meeting", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Create Meeting", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
 async def create_meeting(
     summary: str,
     dtstart: ISODateTime,
@@ -1733,7 +1739,7 @@ async def create_meeting(
     calendar_uri: str = "",
     ctx: Context = None
 ) -> dict[str, Any]:
-    """Quickly create a meeting with attendees.
+    """Quickly create a meeting with attendees. Sends calendar invitations via the backend's configured SMTP transport (outbound external side effect).
 
     Args:
         summary: Meeting title.
@@ -1902,7 +1908,7 @@ async def search_todos(
         limit: Maximum results. Defaults to 50.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().search_todos(query, get_user_token(), calendar_uri, limit, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().search_todos(query, get_user_token(), calendar_uri, limit, include_all_fields)
     return {"items": json_to_toon(data)}
 
 
@@ -2117,7 +2123,7 @@ async def list_notes(
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().list_notes(get_user_token(), "", include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().notes_list(get_user_token(), "", include_all_fields if ALLOW_ALL_AGGREGATE else False)
     return {"items": json_to_toon(data)}
 
 
@@ -2133,7 +2139,7 @@ async def list_notes_by_category(
         category: Category to filter by.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().list_notes(get_user_token(), category, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().notes_list(get_user_token(), category, include_all_fields if ALLOW_ALL_AGGREGATE else False)
     return {"items": json_to_toon(data)}
 
 
@@ -2237,7 +2243,7 @@ async def search_notes(
         limit: Maximum results. Defaults to 50.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().list_notes(get_user_token(), "", include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().notes_list(get_user_token(), "", include_all_fields)
     if isinstance(data, list):
         tokens = _tokenize(query)
         if tokens:
@@ -2514,7 +2520,7 @@ async def delete_deck_board(
     return await get_client().deck_delete_board(board_id, get_user_token())
 
 
-@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Delete Deck Stack", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Delete Deck Stack", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def delete_deck_stack(
     board_id: int,
     stack_id: int,
@@ -2615,7 +2621,7 @@ async def assign_deck_label(
     return await get_client().deck_assign_label(board_id, stack_id, card_id, label_id, get_user_token(), ALLOW_ALL_AGGREGATE)
 
 
-@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Remove Deck Label", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Remove Deck Label", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def remove_deck_label(
     board_id: int,
     stack_id: int,
@@ -2754,7 +2760,7 @@ async def get_message_body(
     return await get_client().mail_get_message_body(account_id, message_id, get_user_token())
 
 
-@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Send Message", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Send Message", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
 async def send_message(
     account_id: int,
     subject: str,
@@ -2765,7 +2771,7 @@ async def send_message(
     attachment_paths: Optional[list[str]] = None,
     ctx: Context = None
 ) -> dict[str, Any]:
-    """Send an email message, optionally attaching files stored in Nextcloud.
+    """Send an email message, optionally attaching files stored in Nextcloud. Sends via the backend's configured SMTP transport (outbound external delivery outside the Nextcloud API).
 
     Args:
         account_id: Account ID. Get this from list_all_accounts().
@@ -2818,7 +2824,10 @@ async def create_email_draft(
         bcc: BCC recipient email.
     """
     result = await get_client().mail_save_draft(account_id, subject, body, to, cc, bcc, get_user_token(), ALLOW_ALL_AGGREGATE)
-    return {"id": result.get("id") if isinstance(result, dict) else None, "status": "draft_created"}
+    draft_id = result.get("id") if isinstance(result, dict) else None
+    if draft_id is None and isinstance(result, dict):
+        draft_id = result.get("databaseId")
+    return {"id": draft_id, "status": "draft_created"}
 
 
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Set Message Flags", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
@@ -2981,7 +2990,7 @@ async def remove_talk_participant(
     return await get_client().talk_remove_participant(token, attendee_id, get_user_token())
 
 
-@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Send Direct Message (DM)", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Send Direct Message", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 async def send_direct_message(
     recipient: str,
     message: str,
@@ -3185,16 +3194,16 @@ async def list_table_rows(
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Create Table Row", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 async def create_table_row(
     table_id: int,
-    data: dict[str, Any],
+    data: str,
     ctx: Context = None
 ) -> dict[str, Any]:
     """Insert a new row in a table.
 
     Args:
         table_id: Table ID. Get this from list_tables().
-        data: Column values keyed by column title or ID. Use get_table_schema() to discover available columns.
+        data: JSON object mapping column titles or IDs to values. Use get_table_schema() to discover available columns. Example: {"Name": "Alice", "Status": "Open"}
     """
-    return await get_client().tables_create_row(table_id, json.dumps(data), get_user_token(), ALLOW_ALL_AGGREGATE)
+    return await get_client().tables_create_row(table_id, data, get_user_token(), ALLOW_ALL_AGGREGATE)
 
 
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Get Table Row", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
@@ -3215,16 +3224,16 @@ async def get_table_row(
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Update Table Row", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def update_table_row(
     row_id: int,
-    data: Optional[dict[str, Any]] = None,
+    data: Optional[str] = None,
     ctx: Context = None
 ) -> dict[str, Any]:
     """Update an existing row in a table.
 
     Args:
         row_id: Row ID. Get this from list_table_rows(table_id).
-        data: Column values keyed by column title or ID. Use get_table_schema() to discover available columns.
+        data: JSON object mapping column titles or IDs to values. Use get_table_schema() to discover available columns. Example: {"Name": "Alice2", "Status": "Closed"}
     """
-    return await get_client().tables_update_row(row_id, json.dumps(data) if data is not None else None, get_user_token(), ALLOW_ALL_AGGREGATE)
+    return await get_client().tables_update_row(row_id, data, get_user_token(), ALLOW_ALL_AGGREGATE)
 
 
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Delete Table Row", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
@@ -3576,7 +3585,7 @@ async def search_collective_pages(
         limit: Maximum results. Defaults to 50.
         include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    data = await get_client().collectives_search_pages(collective_id, query, get_user_token(), limit, include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().collectives_search_pages(collective_id, query, get_user_token(), limit, include_all_fields)
     return {"items": json_to_toon(data)}
 
 
@@ -3685,7 +3694,7 @@ async def assign_collective_tag(
     return await get_client().collectives_assign_tag(collective_id, page_id, tag_id, get_user_token(), ALLOW_ALL_AGGREGATE)
 
 
-@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Remove Collective Tag", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+@mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Remove Collective Tag", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def remove_collective_tag(
     collective_id: int,
     page_id: int,
@@ -3842,7 +3851,7 @@ async def update_circle_member_level(
 
 
 @mcp.tool(tags={"advanced", "nextcloud"}, annotations=ToolAnnotations(title="Check Server Status", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-async def check_server_status(ctx: Context) -> dict[str, Any]:
+async def check_server_status(ctx: Context = None) -> dict[str, Any]:
     """Check connectivity to the Nextcloud backend."""
     try:
         data = await get_client().get_capabilities(get_user_token())

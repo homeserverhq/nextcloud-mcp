@@ -178,6 +178,9 @@ def calendar_event_lifecycle(s: Scenario) -> None:
         s.check("meeting event is stored",
                 lambda: require(got.data.get("summary") == "Audit Meeting", got.data))
 
+    s.skip("meeting invitation delivery", "",
+           "external SMTP invitation delivery is not verified (explicit external capability)")
+
     availability = s.call("find availability", "find_availability", {
         "calendar_uris": uri, **_window(DAY),
     })
@@ -302,15 +305,15 @@ def out_of_office(s: Scenario) -> None:
     existing = bool(current.data.get("firstDay") or current.data.get("message")
                     or current.data.get("status") not in (None, "", "not_set"))
     if existing:
-        s.skip("out-of-office mutation",
+        s.skip("out-of-office mutation", "set_ooo",
                f"OOO already configured; refusing to overwrite it: {current.data}")
         return
 
     first = (DAY + dt.timedelta(days=5)).isoformat()
     last = (DAY + dt.timedelta(days=7)).isoformat()
     s.call("set ooo", "set_ooo", {
-        "first_day": f"{first}T09:00:00-06:00",
-        "last_day": f"{last}T17:00:00-06:00",
+        "first_day": first,
+        "last_day": last,
         "status": "Away",
         "message": "Audit OOO message",
     })

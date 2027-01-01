@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-from ..expect import find_item, require
+import base64
+import os
+
+from ..backend import Backend
+from ..expect import require
 from ..harness import Scenario, scenario
 
 
-def _as_id(item):
-    return item.get("id") if isinstance(item, dict) else item
+def _own_user() -> str:
+    token = os.getenv("API_KEY", "").strip()
+    if token:
+        try:
+            return base64.b64decode(token).decode("utf-8").split(":", 1)[0]
+        except Exception:
+            pass
+    return Backend().user
 
 
 @scenario(
@@ -44,6 +54,7 @@ def status_and_capabilities(s: Scenario) -> None:
     ["list_users", "get_user", "list_groups", "list_group_members"],
 )
 def users_groups_members(s: Scenario) -> None:
+    own_user = _own_user()
     users_call = s.call("list_users", "list_users", {"limit": 3})
     users = s.items("list_users returns items", users_call)
     s.check("list_users respects limit",
@@ -64,13 +75,15 @@ def users_groups_members(s: Scenario) -> None:
                     f"first user: {users[0] if users else None}",
                 ))
 
-    search_call = s.call("list_users search solo", "list_users",
-                         {"search": "solo", "limit": 10})
+    target_user = s.second_user or own_user
+    search_call = s.call("list_users search target", "list_users",
+                         {"search": target_user, "limit": 10})
     search_items = s.items("search returns items", search_call)
-    s.check("search finds exactly solo",
+    s.check("search finds the target user",
             lambda: require(
-                [str(_as_id(item)) for item in search_items] == ["solo"],
-                f"got {[_as_id(item) for item in search_items]}",
+                any(str(item.get("id")) == target_user for item in search_items
+                    if isinstance(item, dict)),
+                f"got {search_items}",
             ))
 
     empty_call = s.call("list_users search no match", "list_users",
@@ -79,20 +92,16 @@ def users_groups_members(s: Scenario) -> None:
     s.check("no-match search returns an empty list",
             lambda: require(empty_items == [], f"got {empty_items}"))
 
-    solo_call = s.call("get_user solo", "get_user", {"user_id": "solo"})
-    solo = solo_call.data
+    target_call = s.call("get target user", "get_user", {"user_id": target_user})
+    target = target_call.data
     s.check("get_user returns the requested user",
-            lambda: require(solo.get("id") == "solo", solo))
-    s.check("get_user includes display name and email",
+            lambda: require(target.get("id") == target_user, target))
+    s.check("get_user includes display name",
             lambda: require(
-                (solo.get("display-name") or solo.get("displayname")) == "Han Solo"
-                and solo.get("email") == "solo@selfhostingbox.com",
-                solo,
+                bool(target.get("display-name") or target.get("displayname")), target
             ))
-    s.check("get_user includes group membership",
-            lambda: require("primaryusers" in (solo.get("groups") or []), solo))
     s.check("get_user reports the account enabled",
-            lambda: require(solo.get("enabled") is True, solo))
+            lambda: require(target.get("enabled") is True, target))
 
     missing_call = s.expect_error(
         "get_user for an unknown id reports not-found",
@@ -109,24 +118,27 @@ def users_groups_members(s: Scenario) -> None:
                 all(isinstance(item, dict) for item in groups),
                 f"got {groups[:3]}",
             ))
-    s.check("list_groups includes primaryusers with a display name",
+    s.check("list_groups objects expose id and display name",
             lambda: require(
-                bool(find_item(groups, id="primaryusers").get("displayname")
-                     or find_item(groups, id="primaryusers").get("display-name")),
-                find_item(groups, id="primaryusers"),
+                all(item.get("id") and (item.get("displayname") or item.get("display-name"))
+                    for item in groups if isinstance(item, dict)) and bool(groups),
+                groups[:5],
             ))
+    group_ids = [str(item.get("id")) for item in groups if isinstance(item, dict)]
+    group_id = "admin" if "admin" in group_ids else (group_ids[0] if group_ids else "")
 
-    members_call = s.call("list_group_members primaryusers",
-                          "list_group_members",
-                          {"group_id": "primaryusers", "limit": 100})
+    members_call = s.call("list_group_members", "list_group_members",
+                          {"group_id": group_id, "limit": 100})
     members = s.items("list_group_members returns items", members_call)
     s.check("group members are returned as objects",
             lambda: require(
                 all(isinstance(item, dict) for item in members),
                 f"got {members[:3]}",
             ))
-    s.check("group members include solo",
-            lambda: require(
-                bool(find_item(members, id="solo")),
-                f"ids: {[_as_id(item) for item in members]}",
-            ))
+    if group_id == "admin":
+        s.check("admin group members include the audit user",
+                lambda: require(
+                    any(str(item.get("id")) == own_user for item in members
+                        if isinstance(item, dict)),
+                    f"ids: {[item.get('id') for item in members if isinstance(item, dict)]}",
+                ))

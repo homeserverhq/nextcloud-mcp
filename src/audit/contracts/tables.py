@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from toon_mcp import toon_to_json
 
 from ..expect import find_item, require
@@ -108,7 +110,7 @@ def table_schema_row_lifecycle(s: Scenario) -> None:
             ))
 
     first_row = s.call("create row by title", "create_table_row",
-                       {"table_id": table_id, "data": {"Name": "Alice"}})
+                       {"table_id": table_id, "data": json.dumps({"Name": "Alice"})})
     first_id = first_row.data.get("id")
     s.check("create_table_row resolves a column title to its id",
             lambda: require(
@@ -118,7 +120,7 @@ def table_schema_row_lifecycle(s: Scenario) -> None:
 
     second_row = s.call("create row by technical name", "create_table_row",
                         {"table_id": table_id,
-                         "data": {technical_name: "Bob"}})
+                         "data": json.dumps({technical_name: "Bob"})})
     second_id = second_row.data.get("id")
     s.check("create_table_row resolves a technical name",
             lambda: require(
@@ -152,7 +154,7 @@ def table_schema_row_lifecycle(s: Scenario) -> None:
                             f"got {len(limited_rows)} rows"))
 
     updated_row = s.call("update row", "update_table_row",
-                         {"row_id": first_id, "data": {"Name": "Alice2"}})
+                         {"row_id": first_id, "data": json.dumps({"Name": "Alice2"})})
     s.check("update_table_row returns the new value",
             lambda: require(_value(updated_row.data, column_id) == "Alice2",
                             updated_row.data))

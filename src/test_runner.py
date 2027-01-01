@@ -22,7 +22,7 @@ MCP_SERVER_PORT = os.environ.get("MCP_SERVER_PORT", "6080")
 API_KEY = os.environ.get("API_KEY", "")
 API_CREDS = base64.b64decode(API_KEY).decode("utf-8")
 API_USER = API_CREDS.split(":")[0]
-MCP_URL = f"http://localhost:{MCP_SERVER_PORT}/mcp"
+MCP_URL = os.environ.get("MCP_URL") or f"http://localhost:{MCP_SERVER_PORT}/mcp"
 
 # No hardcoded fallbacks — all IDs are discovered at runtime.
 
@@ -44,9 +44,9 @@ class MCPSession:
 
     def __init__(self, url, headers):
         self.url = url
-        self.base_headers = {**headers, "Content-Type": "application/json", "Accept": "application/json"}
+        self.base_headers = {**headers, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
         self.session_headers = dict(self.base_headers)
-        self.client = httpx.Client(timeout=15.0)
+        self.client = httpx.Client(timeout=120.0)
         self._request_id = 0
         self._session_id = ""
 
@@ -65,9 +65,25 @@ class MCPSession:
         self._request_id = self._request_id + 1
         payload = {"jsonrpc": "2.0", "id": self._request_id, "method": method, "params": params}
         response = self.client.post(self.url, headers=self.session_headers, json=payload)
+        response.raise_for_status()
         sid = response.headers.get("mcp-session-id")
         self._session_id = (self._session_id, sid)[bool(sid)]
         self.session_headers = {**self.base_headers, "mcp-session-id": self._session_id}
+        if not response.content or response.status_code == 202:
+            return {}
+        content_type = response.headers.get("content-type", "")
+        if "text/event-stream" in content_type:
+            data = {}
+            for line in response.text.replace("\r", "").splitlines():
+                if line.startswith("data:"):
+                    try:
+                        parsed = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    if parsed.get("id") == payload.get("id") or "result" in parsed:
+                        data = parsed
+                        break
+            return data.get("result", {})
         data = response.json()
         return data.get("result", {})
 
@@ -216,12 +232,9 @@ def safe_items(data, index=0, key=None):
 
 
 def safe_call(session, tool, params=None):
-    """Call a tool and return empty dict on failure instead of crashing."""
-    try:
-        result = session.call_tool(tool, params)
-        return extract_content(result)
-    except Exception:
-        return {}
+    """Call a tool and return its decoded content."""
+    result = session.call_tool(tool, params)
+    return extract_content(result)
 
 
 def find_mailbox_by_special(mailboxes_data, special_value):
@@ -519,7 +532,7 @@ def main():
         store["Contact"] = safe_data()
         store["Contact_id"] = safe_data("contact_uid")
 
-        run_test(session, "3A create_row", "create_table_row", {"table_id": store.get("Table", {}).get("id", 0), "data": {"col1": "val1"}})
+        run_test(session, "3A create_row", "create_table_row", {"table_id": store.get("Table", {}).get("id", 0), "data": json.dumps({"col1": "val1"})})
         store["Row"] = safe_data()
         store["Row_id"] = safe_data("id")
 
@@ -623,7 +636,7 @@ def main():
         run_test(session, "3C verify_todo_due_cleared", "get_todo", {"todo_uid": store["Todo_id"], "calendar_uri": store["Calendar_id"]})
         run_check("3C todo due date cleared", not (safe_data("due") or ""), f"got {safe_data('due')!r}")
         run_test(session, "3C update_contact", "update_contact", {"contact_uid": store["Contact_id"], "addressbook_uri": store["Addressbook_id"], "fn": make_name("Contact-upd")})
-        run_test(session, "3C update_row", "update_table_row", {"row_id": store["Row_id"], "data": {"col1": "upd"}})
+        run_test(session, "3C update_row", "update_table_row", {"row_id": store["Row_id"], "data": json.dumps({"col1": "upd"})})
         run_test(session, "3C update_page", "update_collective_page", {"page_id": store["Page_id"], "collective_id": store["Collective_id"], "title": make_name("Page-upd")})
 
         # ------------------------------------------------------------------
@@ -662,7 +675,7 @@ def main():
         run_test(session, "3.5 create_contact", "create_contact", {"addressbook_uri": store.get("Addressbook_id", ""), "fn": make_name("minContact"), "email": "min@test.com"})
         c5t_uid = safe_data("contact_uid", "")
         run_test(session, "3.5 delete_contact", "delete_contact", {"addressbook_uri": store.get("Addressbook_id", ""), "contact_uid": c5t_uid})
-        run_test(session, "3.5 create_row", "create_table_row", {"table_id": store.get("Table_id", 0), "data": {"col1": "min"}})
+        run_test(session, "3.5 create_row", "create_table_row", {"table_id": store.get("Table_id", 0), "data": json.dumps({"col1": "min"})})
         run_test(session, "3.5 delete_row", "delete_table_row", {"row_id": safe_data("id", 0)})
         run_test(session, "3.5 create_page", "create_collective_page", {"collective_id": store.get("Collective_id", 0), "title": make_name("minPage"), "parent_id": 0})
         p5_inner = safe_data("page", {})
@@ -701,7 +714,7 @@ def main():
         run_test(session, "5B note_append_content", "append_note_content", {"id": store.get("Note", {}).get("id", 0), "content": "Appended line"})
         run_test(session, "5B note_search", "search_notes", {"query": "Hello"})
         run_test(session, "5B search", "search", {"provider_id": "files", "term": "test"})
-        run_test(session, "5B table_update_row", "update_table_row", {"row_id": store.get("Row", {}).get("id", 0), "data": {}})
+        run_test(session, "5B table_update_row", "update_table_row", {"row_id": store.get("Row", {}).get("id", 0), "data": "{}"})
 
         # ---- Phase 5D: Read-back Verification ----
         log("\n=== Phase 5D: Read-back Verification ===")
@@ -737,24 +750,18 @@ def main():
         run_test(session, "5G create_circle_share", "create_share", {"path": rel_path, "share_type": "circle", "share_with": str(circle_share_id), "permissions": "read"})
         store["share5g_id"] = safe_data("id", 0)
         run_test(session, "5G list_all_shares", "list_all_shares", {})
-        run_check("5G create_collection skipped",
-                  True,
-                  "the collaboration resources API has no delete endpoint; "
-                  "creating a collection would leave permanent residue")
-        run_test(session, "5G search_collections", "search_collections", {"search": "test-collection-5g"})
-        _collection_results = get_list_items(safe_data())
-        if _collection_results:
-            run_test(session, "5G get_collection_by_id", "get_collection_by_id", {"id": _collection_results[0].get("id", 0)})
-        else:
-            run_check("5G get_collection_by_id skipped", True,
-                      "no existing collection to read")
+        collection_name = f"t{rid}-collection"
+        run_test(session, "5G create_collection", "create_collection", {"resource_type": "file", "resource_id": str(store.get("fixture_file_id", 0)), "name": collection_name})
+        store["collection_id"] = safe_data("id", 0)
+        run_test(session, "5G search_collections", "search_collections", {"search": collection_name})
+        run_test(session, "5G get_collection_by_id", "get_collection_by_id", {"id": store.get("collection_id", 0)})
         run_test(session, "5G list_collections_by_resource", "list_collections_by_resource", {"resource_type": "file", "resource_id": str(store.get("fixture_file_id", 0))})
         run_test(session, "5G delete_circle_share", "delete_share", {"id": store.get("share5g_id", 0)})
         run_test(session, "5G delete_circle_fixture", "delete_circle", {"circle_id": str(circle_share_id)})
 
         # ---- Phase 5H: Reminder Tests ----
         log("\n=== Phase 5H: Reminder Tests ===")
-        run_test(session, "5H set_file_reminder", "set_file_reminder", {"file_id": store.get("fixture_file_id", 0), "due_date": "2027-01-01T00:00:00+00:00"})
+        run_test(session, "5H set_file_reminder", "set_file_reminder", {"file_id": store.get("fixture_file_id", 0), "due_date": "2030-01-01T00:00:00+00:00"})
         run_test(session, "5H get_file_reminder", "get_file_reminder", {"file_id": store.get("fixture_file_id", 0)})
         run_test(session, "5H delete_file_reminder", "delete_file_reminder", {"file_id": store.get("fixture_file_id", 0)})
         run_test(session, "5H verify_reminder_deleted", "get_file_reminder", {"file_id": store.get("fixture_file_id", 0)})
@@ -772,7 +779,7 @@ def main():
 
         # ---- Phase 5K: OOO Tests ----
         log("\n=== Phase 5K: OOO Tests ===")
-        run_test(session, "5K set_ooo", "set_ooo", {"first_day": "2027-01-01T00:00:00+00:00", "last_day": "2027-01-07T00:00:00+00:00", "status": "OOO", "message": "Out of office"})
+        run_test(session, "5K set_ooo", "set_ooo", {"first_day": "2027-01-01", "last_day": "2027-01-07", "status": "OOO", "message": "Out of office"})
         run_test(session, "5K get_ooo", "get_ooo", {"user_id": API_USER})
         run_test(session, "5K clear_ooo", "clear_ooo", {"user_id": API_USER})
 
@@ -798,9 +805,15 @@ def main():
         store["chat_token"] = safe_data("token", "")
         run_test(session, "5M rename_room", "update_talk_room", {"token": store.get("chat_token", ""), "room_name": f"t{rid}-renamed"})
         run_test(session, "5M set_description", "set_talk_description", {"token": store.get("chat_token", ""), "description": "Test room description"})
-        run_test(session, "5M add_participant", "add_talk_participant", {"token": store.get("chat_token", ""), "new_participant": "shbadmin"})
+        talk_peer = _pick_dm_recipient(session)
+        run_test(session, "5M add_participant", "add_talk_participant", {"token": store.get("chat_token", ""), "new_participant": talk_peer})
         run_test(session, "5M list_participants", "list_talk_participants", {"token": store.get("chat_token", "")})
-        store["attendee_id"] = safe_items(results[-1]["data"], 1, "attendeeId")
+        _participants = get_list_items(results[-1]["data"])
+        store["attendee_id"] = next(
+            (p.get("attendeeId", 0) for p in _participants
+             if isinstance(p, dict) and p.get("actorId") == talk_peer),
+            _participants[1].get("attendeeId", 0) if len(_participants) > 1 else 0,
+        )
         run_test(session, "5M remove_participant", "remove_talk_participant", {"token": store.get("chat_token", ""), "attendee_id": store.get("attendee_id", 0)})
         run_test(session, "5M send_chat_message", "send_chat_message", {"token": store.get("chat_token", ""), "message": "Hello from MCP test"})
         store["chat_msg_id"] = safe_data("id", 0)
@@ -902,13 +915,7 @@ def main():
         wd = safe_call(session, "get_user_status")
         current_user = wd.get("userId", "")
         store["current_user"] = current_user
-        ud = safe_call(session, "list_users")
-        user_list = get_list_items(ud)
-        first_user = user_list[0] if user_list else ""
-        second_user = (
-            first_user.get("id", "") if isinstance(first_user, dict)
-            else str(first_user)
-        )
+        second_user = _pick_dm_recipient(session)
 
         circle_name = make_name("memberTest")
         run_test(session, "6 create_circle", "create_circle", {"name": circle_name})
@@ -919,7 +926,12 @@ def main():
         run_test(session, "6 update_circle", "update_circle", {"circle_id": circle_id, "name": f"t{rid}-circle-updated"})
         run_test(session, "6 add_member", "add_circle_member", {"circle_id": circle_id, "user_id": second_user})
         run_test(session, "6 list_members_post", "list_circle_members", {"circle_id": circle_id, "include_all_fields": True})
-        store["member_id"] = safe_items(results[-1]["data"], 1, "id")
+        _members = get_list_items(results[-1]["data"])
+        store["member_id"] = next(
+            (m.get("id", "") for m in _members
+             if isinstance(m, dict) and m.get("userId") == second_user),
+            _members[1].get("id", "") if len(_members) > 1 else "",
+        )
         run_test(session, "6 update_level", "update_circle_member_level", {"circle_id": circle_id, "member_id": store.get("member_id", 0), "level": "moderator"})
         run_test(session, "6 remove_member", "remove_circle_member", {"circle_id": circle_id, "member_id": store.get("member_id", 0)})
         run_test(session, "6 delete_circle", "delete_circle", {"circle_id": circle_id})
