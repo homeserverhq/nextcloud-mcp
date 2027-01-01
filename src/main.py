@@ -3728,14 +3728,16 @@ async def list_circles(
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Get Circle", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def get_circle(
     circle_id: str,
+    include_all_fields: bool = False,
     ctx: Context = None
 ) -> dict[str, Any]:
     """Get a Circle by ID.
 
     Args:
         circle_id: Circle ID.
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    return await get_client().circles_get(circle_id, get_user_token())
+    return await get_client().circles_get(circle_id, get_user_token(), include_all_fields)
 
 
 @mcp.tool(tags={"primary", "nextcloud"}, annotations=ToolAnnotations(title="Create Circle", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))

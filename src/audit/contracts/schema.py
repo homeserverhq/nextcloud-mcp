@@ -31,6 +31,13 @@ def _prop(tool: dict[str, Any], name: str) -> dict[str, Any]:
     return ((tool.get("inputSchema") or {}).get("properties") or {}).get(name) or {}
 
 
+NON_RECORD_GET_HELPERS = {
+    "get_direct_download_url",
+    "get_note_attachment",
+    "get_message_body",
+}
+
+
 def _is_aggregate_list_name(name: str, description: str) -> bool:
     if name.startswith("list_"):
         return True
@@ -40,6 +47,14 @@ def _is_aggregate_list_name(name: str, description: str) -> bool:
         return False
     first = (description or "").strip().lower().split(".")[0]
     return first.startswith(("list ", "lists ", "get all ", "fetch all "))
+
+
+def _is_record_get_name(name: str, description: str) -> bool:
+    return (
+        name.startswith("get_")
+        and not _is_aggregate_list_name(name, description)
+        and name not in NON_RECORD_GET_HELPERS
+    )
 
 
 def _datey_param(name: str) -> bool:
@@ -188,6 +203,13 @@ def _schema_checks(sc: Scenario) -> None:
                 bad_include.append(f"{name}:doc={desc!r}")
         elif _is_aggregate_list_name(name, description):
             bad_include.append(f"{name}:missing-param")
+        elif _is_record_get_name(name, description):
+            bad_include.append(f"{name}:missing-param")
+    circle_include = _prop(by_name.get("get_circle", {}), "include_all_fields")
+    if not (circle_include.get("type") == "boolean"
+            and circle_include.get("default") is False
+            and str(circle_include.get("description") or "") == INCLUDE_DOC):
+        bad_include.append("get_circle:exact-description-required")
     check("include_all_fields exact canonical schema description on every list/get tool",
           not bad_include, f"bad: {bad_include[:30]}")
 
