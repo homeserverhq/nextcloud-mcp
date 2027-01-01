@@ -1,8 +1,7 @@
-"""Minimal JSON-RPC client used by the audit runner.
+"""SSE/TOON-aware MCP JSON-RPC client for the semantic audit.
 
-The audit suite talks to the same streamable-HTTP MCP endpoint as any other
-consumer. It deliberately does not import the server code, so it observes the
-real wire behaviour (TOON strings, structured content, error messages).
+Talks to the live Streamable HTTP endpoint exactly like an external consumer.
+Never imports server implementation code to compute expected values.
 """
 
 from __future__ import annotations
@@ -21,22 +20,57 @@ class AuditError(AssertionError):
     """Raised when a tool response violates an expectation."""
 
 
-def _token_from_env() -> str:
+def token_from_env() -> str:
     token = os.getenv("API_KEY", "").strip()
     if token:
         return token
     user = os.getenv("NEXTCLOUD_USER", "").strip()
     password = os.getenv("NEXTCLOUD_PASSWORD", "").strip()
-    if not user or not password:
-        raise SystemExit(
-            "Set API_KEY (base64 of user:password) or NEXTCLOUD_USER / "
-            "NEXTCLOUD_PASSWORD before running the audit."
-        )
-    return base64.b64encode(f"{user}:{password}".encode()).decode()
+    if user and password:
+        return base64.b64encode(f"{user}:{password}".encode()).decode()
+    return ""
+
+
+def _parse_sse(body: str) -> list[dict[str, Any]]:
+    """Parse SSE frames, tolerating CRLF and multi-line data payloads."""
+    messages: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+    for line in body.replace("\r", "").splitlines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+        elif line == "" and data_lines:
+            payload = "\n".join(data_lines)
+            data_lines = []
+            try:
+                messages.append(json.loads(payload))
+            except json.JSONDecodeError:
+                continue
+    if data_lines:
+        try:
+            messages.append(json.loads("\n".join(data_lines)))
+        except json.JSONDecodeError:
+            pass
+    return messages
+
+
+def decode_value(raw: Any) -> Any:
+    """Decode a TOON (or JSON-encoded string) value; leave other values."""
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except Exception:
+            pass
+        try:
+            return toon_to_json(raw)
+        except Exception as exc:
+            raise AuditError(f"value is not valid TOON/JSON ({exc}); raw={raw!r}") from exc
+    return raw
 
 
 class ToolCall:
-    """One tools/call result plus convenience decoding."""
+    """One operations/call result plus decoded payload helpers."""
 
     def __init__(self, name: str, arguments: dict[str, Any],
                  result: dict[str, Any] | None, elapsed: float):
@@ -45,24 +79,51 @@ class ToolCall:
         self.result = result or {}
         self.elapsed = elapsed
         self.is_error = bool(self.result.get("isError"))
-        content = self.result.get("content") or [{}]
-        self.text = content[0].get("text", "") if content else ""
+        content = self.result.get("content") or []
+        texts = [
+            c.get("text", "")
+            for c in content
+            if isinstance(c, dict) and c.get("type") == "text"
+        ]
+        self.text = "\n".join(texts).strip()
         structured = self.result.get("structuredContent")
         self.data: dict[str, Any] = structured if isinstance(structured, dict) else {}
         if not self.data and self.text:
             try:
-                parsed = json.loads(self.text)
+                parsed = decode_value(self.text)
                 if isinstance(parsed, dict):
                     self.data = parsed
-            except Exception:
+                elif isinstance(parsed, list):
+                    self.data = {"items": parsed}
+            except AuditError:
                 pass
 
     @property
     def error(self) -> str:
-        return (self.text or "unknown tool error").strip()
+        if self.text:
+            return self.text
+        if "error" in self.result:
+            return str(self.result["error"])
+        return "unknown tool error"
+
+    def raw_field(self, field: str) -> Any:
+        if not isinstance(self.data, dict):
+            raise AuditError(
+                f"{self.name}: response is {type(self.data).__name__}, expected dict"
+            )
+        if field not in self.data:
+            raise AuditError(
+                f"{self.name}: response is missing {field!r}: {list(self.data)}"
+            )
+        return decode_value(self.data[field])
 
     def items(self, field: str = "items") -> list[Any]:
-        return decode_items(self.data, self.name, field)
+        raw = self.raw_field(field)
+        if not isinstance(raw, list):
+            raise AuditError(
+                f"{self.name}: {field} is {type(raw).__name__}, expected list; raw={raw!r}"
+            )
+        return raw
 
     def to_check(self) -> dict[str, Any]:
         return {
@@ -82,14 +143,7 @@ def decode_items(data: dict[str, Any], tool: str,
         raise AuditError(f"{tool}: response is {type(data).__name__}, expected dict")
     if field not in data:
         raise AuditError(f"{tool}: response is missing {field!r}: {data!r}")
-    raw = data[field]
-    if isinstance(raw, str):
-        try:
-            raw = toon_to_json(raw)
-        except Exception as exc:
-            raise AuditError(
-                f"{tool}: {field} is not valid TOON ({exc}); raw={raw!r}"
-            ) from exc
+    raw = decode_value(data[field])
     if not isinstance(raw, list):
         raise AuditError(
             f"{tool}: {field} is {type(raw).__name__}, expected list; raw={raw!r}"
@@ -98,21 +152,24 @@ def decode_items(data: dict[str, Any], tool: str,
 
 
 class AuditClient:
-    """Synchronous MCP JSON-RPC client."""
+    """Synchronous MCP JSON-RPC client with SSE and session support."""
 
     def __init__(self, url: str | None = None, token: str | None = None,
-                 timeout: float = 120.0):
+                 timeout: float = 180.0, require_token: bool = True):
         self.url = (
             url
             or os.getenv("MCP_URL")
             or f"http://localhost:{os.getenv('MCP_SERVER_PORT', '80')}/mcp"
         )
-        self.token = token or _token_from_env()
+        self.token = token if token is not None else token_from_env()
+        if require_token and not self.token:
+            raise SystemExit("Set API_KEY (base64 user:password) before running the live audit.")
         self.headers = {
             "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/json, text/event-stream",
         }
+        if self.token:
+            self.headers["Authorization"] = f"Bearer {self.token}"
         self.client = httpx.Client(timeout=timeout)
         self._id = 0
         self._session_id = ""
@@ -128,12 +185,25 @@ class AuditClient:
         if session_id:
             self._session_id = session_id
         response.raise_for_status()
-        if not response.content:
+        if not response.content or response.status_code == 202:
             return {}
+        content_type = response.headers.get("content-type", "")
+        if "text/event-stream" in content_type:
+            messages = _parse_sse(response.text)
+            if not messages:
+                return {}
+            wanted = payload.get("id")
+            for message in messages:
+                if message.get("id") == wanted:
+                    return message
+            return messages[0]
         try:
-            return response.json()
+            data = response.json()
         except ValueError:
             return {}
+        if isinstance(data, list):
+            return data[0] if data else {}
+        return data
 
     def _initialize(self) -> None:
         self._post({
@@ -143,7 +213,7 @@ class AuditClient:
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "nextcloud-audit", "version": "1.0"},
+                "clientInfo": {"name": "nextcloud-mcp-audit", "version": "1.0"},
             },
         })
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -151,13 +221,12 @@ class AuditClient:
     def call(self, name: str, arguments: dict[str, Any] | None = None) -> ToolCall:
         self._id += 1
         started = time.perf_counter()
-        payload = {
+        data = self._post({
             "jsonrpc": "2.0",
             "id": self._id,
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments or {}},
-        }
-        data = self._post(payload)
+        })
         elapsed = time.perf_counter() - started
         if "error" in data:
             raise AuditError(f"{name}: JSON-RPC error: {data['error']}")
@@ -176,7 +245,7 @@ class AuditClient:
         return self._tools
 
     def tool_names(self) -> set[str]:
-        return {t.get("name", "") for t in self.tools()}
+        return {tool.get("name", "") for tool in self.tools()}
 
     def close(self) -> None:
         self.client.close()

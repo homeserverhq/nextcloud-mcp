@@ -64,7 +64,7 @@ def user_status_lifecycle(s: Scenario) -> None:
             ))
 
     if original_message and status.get("clearAt"):
-        s.skip("status mutation",
+        s.skip("status mutation", "set_status",
                f"existing status message has an expiry and is preserved: {status}")
         return
 
@@ -85,6 +85,7 @@ def user_status_lifecycle(s: Scenario) -> None:
     s.check("set_status persists the new status",
             lambda: require(got.data.get("status") == "away", got.data))
 
+    s.allow("vacationing")
     s.call("set predefined message", "set_predefined_message",
            {"message_id": "vacationing", "clear_at": CLEAR_AT})
     got = s.call("get predefined message", "get_user_status", {})
@@ -130,12 +131,16 @@ def global_search(s: Scenario) -> None:
                 [item.get("id") for item in providers],
             ))
 
+    file_name = f"{s.prefix}-search.txt"
+    s.call("create search fixture", "write_file",
+           {"path": file_name, "content": "search fixture"})
+    s.cleanup("delete_file", {"path": file_name}, "cleanup search fixture")
     files = s.call("search files provider", "search",
-                   {"provider_id": "files", "term": "Photos", "limit": 10})
+                   {"provider_id": "files", "term": file_name, "limit": 10})
     results = s.check("file search results decode", lambda: _results(files)) or []
     s.check("file search returns matching entries",
             lambda: require(
-                any("photo" in str(item.get("title", "")).casefold()
+                any(file_name in str(item.get("title", ""))
                     for item in results),
                 results[:5],
             ))
@@ -201,7 +206,7 @@ def notifications(s: Scenario) -> None:
             ))
 
     if before_items:
-        s.skip("delete_all_notifications",
+        s.skip("delete_all_notifications", "delete_all_notifications",
                f"{len(before_items)} pre-existing notification(s) would be deleted")
         s.call("delete second notification", "delete_notification",
                {"id": created[1][0]})

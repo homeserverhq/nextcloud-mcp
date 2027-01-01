@@ -1,8 +1,7 @@
-"""Markdown and JSON reporting for the audit suite."""
+"""Markdown and JSON reporting for the Nextcloud MCP semantic audit."""
 
 from __future__ import annotations
 
-import base64
 import datetime as dt
 import json
 import os
@@ -12,13 +11,23 @@ from typing import Any
 from .harness import Run
 
 STATUS_ORDER = ("FAIL", "WARN", "SKIP", "PASS")
+SENSITIVE_KEYS = (
+    "password", "secret", "token", "authorization", "api_key", "apikey",
+    "accesstoken", "refreshtoken", "email", "username", "user",
+)
 
 
-def _user_from_token(token: str) -> str:
-    try:
-        return base64.b64decode(token).decode("utf-8").split(":", 1)[0]
-    except Exception:
-        return "(unknown)"
+def redact(value: Any, key: str = "") -> Any:
+    low = key.lower()
+    if any(word in low for word in SENSITIVE_KEYS):
+        return "***"
+    if isinstance(value, dict):
+        return {k: redact(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v, key) for v in value]
+    if isinstance(value, str):
+        return value if len(value) <= 300 else value[:300] + "...<truncated>"
+    return value
 
 
 def summarize(run: Run) -> dict[str, dict[str, int]]:
@@ -30,16 +39,64 @@ def summarize(run: Run) -> dict[str, dict[str, int]]:
     return dict(summary)
 
 
+def _is_nested_spec(spec: Any) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("type") == "object" or "properties" in spec:
+        return True
+    if spec.get("type") == "array":
+        return _is_nested_spec(spec.get("items") or {})
+    for variant in spec.get("anyOf") or []:
+        if _is_nested_spec(variant):
+            return True
+    return False
+
+
+def nested_parameters(tools: list[dict[str, Any]]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for tool in tools:
+        name = str(tool.get("name") or "")
+        props = (tool.get("inputSchema") or {}).get("properties") or {}
+        names = [prop for prop, spec in props.items() if _is_nested_spec(spec)]
+        if names:
+            result[name] = sorted(names)
+    return result
+
+
+def unexercised_nested(run: Run,
+                       nested: dict[str, list[str]]) -> list[str]:
+    if run.domains is not None:
+        return []
+    missing: list[str] = []
+    for tool, props in nested.items():
+        if tool not in run.tools_called:
+            continue
+        for prop in props:
+            hit = any(
+                result.tool == tool
+                and result.args.get(prop) not in (None, "", [], {})
+                for result in run.results
+            )
+            if not hit:
+                missing.append(f"{tool}.{prop}")
+    return sorted(missing)
+
+
 def coverage(run: Run, live_tools: set[str]) -> dict[str, Any]:
-    missing = sorted(live_tools - run.declared_tools)
-    unknown = sorted(run.declared_tools - live_tools)
+    nested = nested_parameters(run.client.tools())
+    skipped = set(run.skipped_tools)
+    called_effective = run.tools_called | skipped
     return {
         "live": len(live_tools),
         "declared": len(run.declared_tools),
         "called": len(run.tools_called),
-        "missing_contracts": missing,
-        "unknown_contract_tools": unknown,
-        "uncalled": sorted(run.declared_tools - run.tools_called),
+        "skipped": len(skipped),
+        "missing_contracts": sorted(live_tools - run.declared_tools),
+        "unknown_contract_tools": sorted(run.declared_tools - live_tools),
+        "uncalled": sorted(run.declared_tools - called_effective),
+        "skipped_tools": dict(sorted(run.skipped_tools.items())),
+        "nested_parameter_count": sum(len(v) for v in nested.values()),
+        "unexercised_nested": unexercised_nested(run, nested),
     }
 
 
@@ -51,22 +108,33 @@ def failures(run: Run) -> list[dict[str, Any]]:
             "label": r.label,
             "tool": r.tool,
             "detail": r.detail,
-            "args": r.args,
+            "args": redact(r.args),
         }
         for r in run.results
         if r.status == "FAIL"
     ]
 
 
-def write_json(run: Run, live_tools: set[str], path: str) -> None:
+def write_json(run: Run, live_tools: set[str], path: str,
+               metadata: dict[str, Any] | None = None) -> None:
+    metadata = metadata or {}
     payload = {
         "run_id": run.run_id,
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "user": _user_from_token(run.client.token),
+        "repo": "nextcloud-mcp",
         "url": run.client.url,
-        "summary": summarize(run),
+        "identity": metadata.get("identity", {}),
+        "tenant": metadata.get("tenant", {}),
+        "fingerprint": metadata.get("fingerprint", {}),
         "coverage": coverage(run, live_tools),
+        "summary": summarize(run),
         "failures": failures(run),
+        "warnings": run.warnings,
+        "skips": [
+            {"domain": r.domain, "scenario": r.scenario, "label": r.label,
+             "tool": r.tool, "reason": r.detail}
+            for r in run.results if r.status == "SKIP"
+        ],
         "results": [
             {
                 "domain": r.domain,
@@ -74,9 +142,9 @@ def write_json(run: Run, live_tools: set[str], path: str) -> None:
                 "label": r.label,
                 "tool": r.tool,
                 "status": r.status,
-                "detail": r.detail,
+                "detail": redact(r.detail),
                 "elapsed": r.elapsed,
-                "args": r.args,
+                "args": redact(r.args),
             }
             for r in run.results
         ],
@@ -88,7 +156,9 @@ def write_json(run: Run, live_tools: set[str], path: str) -> None:
 
 
 def write_markdown(run: Run, live_tools: set[str], path: str,
+                   metadata: dict[str, Any] | None = None,
                    selected_domains: list[str] | None = None) -> None:
+    metadata = metadata or {}
     cov = coverage(run, live_tools)
     summary = summarize(run)
     total_pass = sum(row["PASS"] for row in summary.values())
@@ -101,8 +171,16 @@ def write_markdown(run: Run, live_tools: set[str], path: str,
     lines.append("")
     lines.append(f"- **Run:** `{run.run_id}`")
     lines.append(f"- **Date:** {dt.datetime.now(dt.timezone.utc).isoformat()}")
-    lines.append(f"- **User:** `{_user_from_token(run.client.token)}`")
     lines.append(f"- **Endpoint:** `{run.client.url}`")
+    identity = metadata.get("identity", {})
+    if identity:
+        lines.append(f"- **Identity:** `{identity}`")
+    tenant = metadata.get("tenant", {})
+    if tenant:
+        lines.append(f"- **Audit tenant:** `{tenant}`")
+    fingerprint = metadata.get("fingerprint", {})
+    for key, value in fingerprint.items():
+        lines.append(f"- **{key}:** `{value}`")
     if selected_domains:
         lines.append(f"- **Domains:** {', '.join(selected_domains)}")
     lines.append("")
@@ -126,27 +204,24 @@ def write_markdown(run: Run, live_tools: set[str], path: str,
     lines.append(f"- Live tools: **{cov['live']}**")
     lines.append(f"- Declared by contracts: **{cov['declared']}**")
     lines.append(f"- Called in this run: **{cov['called']}**")
+    lines.append(f"- Explicitly skipped tools: **{cov['skipped']}**")
+    lines.append(f"- Tools with no contract: **{len(cov['missing_contracts'])}**")
+    lines.append(f"- Nested object parameters: **{cov['nested_parameter_count']}**")
     lines.append(
-        f"- Tools with no contract: **{len(cov['missing_contracts'])}**"
+        f"- Nested parameters never exercised: **{len(cov['unexercised_nested'])}**"
     )
-    if cov["missing_contracts"]:
-        lines.append("")
-        lines.append("Missing contracts:")
-        lines.append("")
-        for name in cov["missing_contracts"]:
-            lines.append(f"- `{name}`")
-    if cov["unknown_contract_tools"]:
-        lines.append("")
-        lines.append("Contracts reference tools that do not exist:")
-        lines.append("")
-        for name in cov["unknown_contract_tools"]:
-            lines.append(f"- `{name}`")
-    if cov["uncalled"]:
-        lines.append("")
-        lines.append("Declared but not reached in this run:")
-        lines.append("")
-        for name in cov["uncalled"]:
-            lines.append(f"- `{name}`")
+    for label, key in (
+        ("Missing contracts", "missing_contracts"),
+        ("Unknown contract tools", "unknown_contract_tools"),
+        ("Declared but not reached", "uncalled"),
+        ("Nested parameters never exercised", "unexercised_nested"),
+    ):
+        if cov[key]:
+            lines.append("")
+            lines.append(f"{label}:")
+            lines.append("")
+            for name in cov[key]:
+                lines.append(f"- `{name}`")
     lines.append("")
 
     failed = failures(run)
@@ -171,15 +246,11 @@ def write_markdown(run: Run, live_tools: set[str], path: str,
             lines.append("```")
             lines.append("")
 
-    warnings = [r for r in run.results if r.status == "WARN"]
-    if warnings:
-        lines.append("## Warnings")
+    if run.warnings:
+        lines.append("## Environment Warnings")
         lines.append("")
-        for item in warnings:
-            lines.append(
-                f"- `{item.domain}` / `{item.scenario}` / `{item.label}`: "
-                f"{item.detail[:500]}"
-            )
+        for warning in run.warnings:
+            lines.append(f"- {warning}")
         lines.append("")
 
     skips = [r for r in run.results if r.status == "SKIP"]
@@ -188,7 +259,8 @@ def write_markdown(run: Run, live_tools: set[str], path: str,
         lines.append("")
         for item in skips:
             lines.append(
-                f"- `{item.domain}` / `{item.label}`: {item.detail}"
+                f"- `{item.domain}` / `{item.scenario}` / `{item.label}` "
+                f"(`{item.tool}`): {item.detail}"
             )
         lines.append("")
 
@@ -201,14 +273,8 @@ def write_markdown(run: Run, live_tools: set[str], path: str,
             current = key
             lines.append(f"### {result.domain} / {result.scenario}")
             lines.append("")
-        marker = {
-            "PASS": "PASS",
-            "FAIL": "FAIL",
-            "SKIP": "SKIP",
-            "WARN": "WARN",
-        }.get(result.status, result.status)
         tool = f" (`{result.tool}`)" if result.tool else ""
-        lines.append(f"- {marker} {result.label}{tool}")
+        lines.append(f"- {result.status} {result.label}{tool}")
     lines.append("")
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

@@ -1,4 +1,4 @@
-"""Talk rooms/messages and Mail read/draft/move/flags."""
+"""Talk rooms/messages and Mail read/draft/send/flags/move contracts."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import time
 from ..backend import Backend
 from ..expect import find_item, require
 from ..harness import Scenario, scenario
-
-SECOND_USER = "solo"
 
 
 @scenario(
@@ -24,9 +22,11 @@ SECOND_USER = "solo"
 )
 def talk_lifecycle(s: Scenario) -> None:
     backend = Backend()
+    second_user = s.second_user
     room = s.call("create room", "create_talk_room",
                   {"room_type": "group", "room_name": f"{s.prefix}-room"})
     token = room.data.get("token")
+    s.own(token)
     s.check("create_talk_room returns a token",
             lambda: require(bool(token), room.data))
     s.cleanup("delete_talk_room", {"token": token}, "cleanup talk room")
@@ -49,7 +49,7 @@ def talk_lifecycle(s: Scenario) -> None:
         room_detail = backend.talk_room(token)
     except Exception as exc:
         room_detail = {}
-        s.skip("room description verification",
+        s.skip("room description verification", "set_talk_description",
                f"could not read the room through the backend: {exc}")
     if room_detail:
         s.check("room description persisted",
@@ -62,30 +62,34 @@ def talk_lifecycle(s: Scenario) -> None:
     s.check("room starts with the owner as a participant",
             lambda: require(bool(parts), parts))
 
-    s.call("add participant", "add_talk_participant",
-           {"token": token, "new_participant": SECOND_USER, "source": "users"})
-    participants = s.call("list participants after add", "list_talk_participants",
-                          {"token": token, "include_all_fields": True})
-    parts = s.items("participants after add return items", participants)
-    member = None
-    for item in parts:
-        if item.get("actorId") == SECOND_USER:
-            member = item
-            break
-    s.check("added participant is listed",
-            lambda: require(member is not None, parts))
-    if member:
-        s.call("remove participant", "remove_talk_participant",
-               {"token": token, "attendee_id": member.get("attendeeId")})
-        participants = s.call("list participants after remove",
-                              "list_talk_participants",
+    if second_user:
+        s.call("add participant", "add_talk_participant",
+               {"token": token, "new_participant": second_user, "source": "users"})
+        participants = s.call("list participants after add", "list_talk_participants",
                               {"token": token, "include_all_fields": True})
-        parts = s.items("participants after remove return items", participants)
-        s.check("removed participant is gone",
-                lambda: require(
-                    not any(item.get("actorId") == SECOND_USER for item in parts),
-                    parts,
-                ))
+        parts = s.items("participants after add return items", participants)
+        member = None
+        for item in parts:
+            if isinstance(item, dict) and item.get("actorId") == second_user:
+                member = item
+                break
+        s.check("added participant is listed",
+                lambda: require(member is not None, parts))
+        if member:
+            s.call("remove participant", "remove_talk_participant",
+                   {"token": token, "attendee_id": member.get("attendeeId")})
+            participants = s.call("list participants after remove",
+                                  "list_talk_participants",
+                                  {"token": token, "include_all_fields": True})
+            parts = s.items("participants after remove return items", participants)
+            s.check("removed participant is gone",
+                    lambda: require(
+                        not any(item.get("actorId") == second_user for item in parts),
+                        parts,
+                    ))
+    else:
+        s.skip("talk participant add/remove", "add_talk_participant",
+               "no disposable/AUDIT second user available")
 
     message = s.call("send chat message", "send_chat_message",
                      {"token": token, "message": "Audit talk message"})
@@ -123,27 +127,34 @@ def talk_lifecycle(s: Scenario) -> None:
                 items[:5],
             ))
 
-    dm = s.call("send direct message", "send_direct_message",
-                {"recipient": SECOND_USER, "message": "Audit DM message"})
-    dm_token = dm.data.get("room_token")
-    dm_id = dm.data.get("id")
-    s.check("send_direct_message targets the requested recipient",
-            lambda: require(
-                (dm.data.get("recipient") or {}).get("id") == SECOND_USER,
-                dm.data,
-            ))
-    s.check("send_direct_message returns the DM room token",
-            lambda: require(bool(dm_token), dm.data))
-    if dm_token and dm_id:
-        s.call("delete DM message", "delete_chat_message",
-               {"token": dm_token, "message_id": dm_id})
-        dm_room_delete = s.attempt("delete DM room", "delete_talk_room",
-                                   {"token": dm_token})
-        if dm_room_delete.is_error:
-            s.skip("delete DM room",
-                   "Talk does not allow deleting a 1:1 room; the message was "
-                   f"removed but the empty conversation remains: "
-                   f"{dm_room_delete.error}")
+    if second_user:
+        dm = s.call("send direct message", "send_direct_message",
+                    {"recipient": second_user, "message": "Audit DM message"})
+        dm_token = dm.data.get("room_token")
+        dm_id = dm.data.get("id")
+        s.own(dm_token)
+        s.check("send_direct_message targets the requested recipient",
+                lambda: require(
+                    (dm.data.get("recipient") or {}).get("id") == second_user,
+                    dm.data,
+                ))
+        s.check("send_direct_message returns the DM room token",
+                lambda: require(bool(dm_token), dm.data))
+        s.check("send_direct_message returns the message id",
+                lambda: require(dm_id is not None, dm.data))
+        if dm_token and dm_id:
+            s.call("delete DM message", "delete_chat_message",
+                   {"token": dm_token, "message_id": dm_id})
+            dm_room_delete = s.attempt("delete DM room", "delete_talk_room",
+                                       {"token": dm_token})
+            if dm_room_delete.is_error:
+                s.skip("delete DM room", "delete_talk_room",
+                       "Talk does not allow deleting a 1:1 room; the message was "
+                       f"removed but the empty conversation remains: "
+                       f"{dm_room_delete.error}")
+    else:
+        s.skip("direct message", "send_direct_message",
+               "no disposable/AUDIT second user available")
 
     s.call("delete room", "delete_talk_room", {"token": token})
     rooms = s.call("list rooms after delete", "list_talk_rooms", {})
@@ -193,10 +204,10 @@ def mail_read_flags_draft_send(s: Scenario) -> None:
 
     accounts = s.call("list accounts", "list_all_accounts", {})
     account_items = s.items("accounts return items", accounts)
-    s.check("the admin mail account is configured",
+    s.check("a mail account is configured",
             lambda: require(bool(account_items), account_items))
     if not account_items:
-        s.skip("mail lifecycle", "no mail account configured")
+        s.skip("mail lifecycle", "list_all_accounts", "no mail account configured")
         return
     account = account_items[0]
     account_id = account.get("accountId") or account.get("id")
@@ -213,68 +224,76 @@ def mail_read_flags_draft_send(s: Scenario) -> None:
                 all(box is not None for box in (inbox, drafts, sent, trash)),
                 [box.get("name") for box in mailboxes],
             ))
-    if not inbox or not drafts or not sent:
-        s.skip("mail message tests", "required mailboxes are missing")
+    if not inbox or not drafts or not sent or not trash:
+        s.skip("mail message tests", "list_mailboxes",
+               "required mailboxes are missing")
         return
 
-    s.skip("list Trash messages",
-           "Nextcloud Mail returns 'mailbox 7 is not cached' "
-           "(MailboxNotCachedException); Trash can only be listed after sync")
-
-    messages = s.call("list messages", "list_messages",
-                      {"account_id": account_id,
-                       "mailbox_db_id": inbox["databaseId"],
-                       "limit": 10, "include_all_fields": True})
-    items = s.items("INBOX messages return items", messages)
-    s.check("INBOX listing exposes database ids and flags",
-            lambda: require(
-                items and all(item.get("databaseId") is not None
-                              and isinstance(item.get("flags"), dict)
-                              for item in items),
-                items[:2],
-            ))
-    if items:
-        message = items[0]
-        message_id = message["databaseId"]
-        subject = message.get("subject")
-        got = s.call("get message", "get_message",
-                     {"account_id": account_id, "message_id": message_id})
-        s.check("get_message returns the same subject",
-                lambda: require(got.data.get("subject") == subject, got.data))
-        body = s.call("get message body", "get_message_body",
-                      {"account_id": account_id, "message_id": message_id})
-        s.check("get_message_body returns message metadata",
-                lambda: require(body.data.get("subject") == subject, body.data))
-    else:
-        s.skip("read an existing message", "INBOX is empty")
+    # Sync Trash via the backend adapter so list_messages works on a fresh
+    # disposable stack, then exercise list_messages through MCP.
+    backend.sync_mailbox(trash["databaseId"])
+    trash_call = s.call("list Trash messages", "list_messages",
+                        {"account_id": account_id,
+                         "mailbox_db_id": trash["databaseId"],
+                         "limit": 10, "include_all_fields": True})
+    trash_items = s.items("Trash messages return items", trash_call)
+    s.check("Trash listing returns a list",
+            lambda: require(isinstance(trash_items, list), trash_items))
 
     draft_subject = f"{s.prefix}-draft"
-    draft_ids: list[int] = []
-    try:
-        draft = s.call("create draft", "create_email_draft",
-                       {"account_id": account_id, "to": address,
-                        "subject": draft_subject, "body": "audit draft body"})
-        s.check("create_email_draft reports draft_created",
-                lambda: require(draft.data.get("status") == "draft_created",
-                                draft.data))
-        for _ in range(3):
-            listing = s.call("list drafts", "list_messages",
-                             {"account_id": account_id,
-                              "mailbox_db_id": drafts["databaseId"],
-                              "limit": 20, "include_all_fields": True})
-            draft_items = s.items("draft messages return items", listing)
-            draft_ids = [
-                item.get("databaseId") for item in draft_items
-                if item.get("subject") == draft_subject
-            ]
-            if draft_ids:
-                break
-            time.sleep(1)
+    created_ids: list[int] = []
+    draft_id_holder: dict[str, int | None] = {"id": None}
+
+    def _delete_mail_fixture(ids: list[int]) -> None:
+        for mailbox_id in ids:
+            if mailbox_id:
+                try:
+                    backend.delete_mail_message(account_id, mailbox_id)
+                except Exception:
+                    pass
+
+    draft = s.call("create draft", "create_email_draft",
+                   {"account_id": account_id, "to": address,
+                    "subject": draft_subject, "body": "audit draft body"})
+    draft_id = draft.data.get("id")
+    draft_id_holder["id"] = draft_id
+    s.own(draft_id)
+    s.check("create_email_draft reports draft_created",
+            lambda: require(draft.data.get("status") == "draft_created",
+                            draft.data))
+    s.check("create_email_draft returns an integer id",
+            lambda: require(draft_id is not None, draft.data))
+
+    if draft_id:
+        backend.sync_mailbox(drafts["databaseId"])
+        listing = s.call("list drafts", "list_messages",
+                         {"account_id": account_id,
+                          "mailbox_db_id": drafts["databaseId"],
+                          "limit": 50, "include_all_fields": True})
+        draft_items = s.items("draft messages return items", listing)
+        draft_ids = [
+            item.get("databaseId") for item in draft_items
+            if isinstance(item, dict) and item.get("subject") == draft_subject
+        ]
+        created_ids.extend(draft_ids)
         s.check("draft is saved in the Drafts mailbox",
                 lambda: require(bool(draft_ids), draft_items[:5]))
-    finally:
-        for draft_id in draft_ids:
-            backend.delete_mail_message(account_id, draft_id)
+        got_draft = s.call("get draft message", "get_message",
+                           {"account_id": account_id, "message_id": draft_id})
+        s.check("get_message returns the draft subject",
+                lambda: require(got_draft.data.get("subject") == draft_subject,
+                                got_draft.data))
+        body = s.call("get_message_body", "get_message_body",
+                      {"account_id": account_id, "message_id": draft_id})
+        s.check("get_message_body returns draft metadata",
+                lambda: require(body.data.get("subject") == draft_subject, body.data))
+        draft_id_holder["id"] = draft_id_holder["id"] or draft_id
+
+    if draft_id_holder["id"]:
+        def _cleanup_draft():
+            _delete_mail_fixture(created_ids)
+            _delete_mail_fixture([draft_id_holder["id"]])
+        s.cleanup_fn(_cleanup_draft)
 
     send_subject = f"{s.prefix}-send"
     sent_result = s.call("send message to self", "send_message",
@@ -284,76 +303,67 @@ def mail_read_flags_draft_send(s: Scenario) -> None:
             lambda: require(sent_result.data.get("status") == "sent",
                             sent_result.data))
 
-    try:
-        inbox_ids: list[int] = []
-        sent_ids: list[int] = []
-        for _ in range(6):
+    inbox_ids: list[int] = []
+    sent_ids: list[int] = []
+    for _ in range(8):
+        try:
             backend.sync_mailbox(inbox["databaseId"])
             backend.sync_mailbox(sent["databaseId"])
-            inbox_ids = _subjects(client, account_id, inbox["databaseId"],
-                                  send_subject)
-            sent_ids = _subjects(client, account_id, sent["databaseId"],
-                                 send_subject)
-            if inbox_ids and sent_ids:
-                break
-            time.sleep(2)
+        except Exception:
+            pass
+        inbox_ids = _subjects(client, account_id, inbox["databaseId"], send_subject)
+        sent_ids = _subjects(client, account_id, sent["databaseId"], send_subject)
+        if inbox_ids and sent_ids:
+            break
+        time.sleep(2)
 
-        if not inbox_ids:
-            s.skip("mail flag and move tests",
-                   "self-sent message was not observable in INBOX after sync")
-            return
+    if not inbox_ids:
+        s.skip("mail flag and move tests", "move_message",
+               "self-sent message was not observable in INBOX after sync; "
+               "external mail delivery is environment-dependent")
+        return
 
-        s.check("self-sent message is observable in INBOX and Sent",
-                lambda: require(bool(inbox_ids) and bool(sent_ids),
-                                {"inbox": inbox_ids, "sent": sent_ids}))
+    created_ids.extend(inbox_ids)
+    created_ids.extend(sent_ids)
+    s.cleanup_fn(lambda: _delete_mail_fixture(created_ids))
 
-        message_id = inbox_ids[0]
-        got = s.call("get sent message", "get_message",
-                     {"account_id": account_id, "message_id": message_id})
-        original_seen = bool((got.data.get("flags") or {}).get("seen"))
-        s.call("toggle seen flag", "set_message_flags",
-               {"account_id": account_id, "message_id": message_id,
-                "seen": not original_seen})
-        got = s.call("get message after flag", "get_message",
-                     {"account_id": account_id, "message_id": message_id})
-        s.check("seen flag changes",
-                lambda: require(
-                    bool((got.data.get("flags") or {}).get("seen"))
-                    != original_seen, got.data))
-        s.call("restore seen flag", "set_message_flags",
-               {"account_id": account_id, "message_id": message_id,
-                "seen": original_seen})
+    s.check("self-sent message is observable in INBOX and Sent",
+            lambda: require(bool(inbox_ids) and bool(sent_ids),
+                            {"inbox": inbox_ids, "sent": sent_ids}))
 
-        s.call("move message to Sent", "move_message",
-               {"account_id": account_id, "message_id": message_id,
-                "mailbox_db_id": sent["databaseId"]})
-        backend.sync_mailbox(sent["databaseId"])
-        moved_ids = _subjects(client, account_id, sent["databaseId"], send_subject)
-        s.check("moved message appears in Sent",
-                lambda: require(bool(moved_ids), moved_ids))
-        if moved_ids:
-            moved_id = max(moved_ids)
-            s.call("move message back to INBOX", "move_message",
-                   {"account_id": account_id, "message_id": moved_id,
-                    "mailbox_db_id": inbox["databaseId"]})
-            backend.sync_mailbox(inbox["databaseId"])
-            returned = _subjects(client, account_id, inbox["databaseId"],
-                                 send_subject)
-            s.check("moved message returned to INBOX",
-                    lambda: require(bool(returned), returned))
-    finally:
-        # Delete every copy of the audit-created message; re-sync first so
-        # moved messages are visible under their current ids.
-        for mailbox in (inbox, sent, drafts):
-            if not mailbox:
-                continue
-            try:
-                backend.sync_mailbox(mailbox["databaseId"])
-            except Exception:
-                pass
-            for message_db_id in _subjects(client, account_id,
-                                           mailbox["databaseId"], send_subject):
-                try:
-                    backend.delete_mail_message(account_id, message_db_id)
-                except Exception:
-                    pass
+    message_id = inbox_ids[0]
+    s.own(message_id)
+    got = s.call("get sent message", "get_message",
+                 {"account_id": account_id, "message_id": message_id})
+    original_seen = bool((got.data.get("flags") or {}).get("seen"))
+    s.call("toggle seen flag", "set_message_flags",
+           {"account_id": account_id, "message_id": message_id,
+            "seen": not original_seen})
+    got = s.call("get message after flag", "get_message",
+                 {"account_id": account_id, "message_id": message_id})
+    s.check("seen flag changes",
+            lambda: require(
+                bool((got.data.get("flags") or {}).get("seen")) != original_seen,
+                got.data))
+    s.call("restore seen flag", "set_message_flags",
+           {"account_id": account_id, "message_id": message_id,
+            "seen": original_seen})
+
+    s.call("move message to Sent", "move_message",
+           {"account_id": account_id, "message_id": message_id,
+            "mailbox_db_id": sent["databaseId"]})
+    backend.sync_mailbox(sent["databaseId"])
+    moved_ids = _subjects(client, account_id, sent["databaseId"], send_subject)
+    s.check("moved message appears in Sent",
+            lambda: require(bool(moved_ids), moved_ids))
+    if moved_ids:
+        moved_id = max(moved_ids)
+        s.own(moved_id)
+        s.call("move message back to INBOX", "move_message",
+               {"account_id": account_id, "message_id": moved_id,
+                "mailbox_db_id": inbox["databaseId"]})
+        backend.sync_mailbox(inbox["databaseId"])
+        returned = _subjects(client, account_id, inbox["databaseId"], send_subject)
+        s.check("moved message returned to INBOX",
+                lambda: require(bool(returned), returned))
+        created_ids.extend(returned)

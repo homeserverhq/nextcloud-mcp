@@ -206,7 +206,7 @@ def collective_page_tag_lifecycle(s: Scenario) -> None:
                         page_tags,
                     ))
         else:
-            s.skip("page tag verification",
+            s.skip("page tag verification", "get_collective_page",
                    "get_collective_page does not expose assigned tags")
 
         s.call("remove tag", "remove_collective_tag",

@@ -8,8 +8,6 @@ from ..backend import Backend
 from ..expect import require
 from ..harness import Scenario, scenario
 
-SECOND_USER = os.getenv("AUDIT_SECOND_USER", "solo")
-SECOND_PASSWORD = os.getenv("AUDIT_SECOND_PASSWORD", "")
 
 
 @scenario(
@@ -21,9 +19,11 @@ SECOND_PASSWORD = os.getenv("AUDIT_SECOND_PASSWORD", "")
     ],
 )
 def user_and_public_share_lifecycle(s: Scenario) -> None:
+    second_user = s.second_user or os.getenv("AUDIT_SECOND_USER", "")
+    second_password = s.second_password or os.getenv("AUDIT_SECOND_PASSWORD", "")
     owner = Backend()
-    recipient = Backend(user=SECOND_USER, password=SECOND_PASSWORD) \
-        if SECOND_PASSWORD else None
+    recipient = Backend(user=second_user, password=second_password) \
+        if second_user and second_password else None
     folder = f"{s.prefix}-share"
     file_name = "shared.txt"
     content = "shared content"
@@ -36,7 +36,7 @@ def user_and_public_share_lifecycle(s: Scenario) -> None:
     share_call = s.call("create user share", "create_share", {
         "path": folder,
         "share_type": "user",
-        "share_with": SECOND_USER,
+        "share_with": second_user,
         "permissions": "read",
     })
     share = share_call.data
@@ -44,7 +44,7 @@ def user_and_public_share_lifecycle(s: Scenario) -> None:
     s.cleanup("delete_share", {"id": share_id}, "cleanup user share")
     s.check("share id is returned", lambda: require(share_id is not None, share))
     s.check("user share targets the requested user",
-            lambda: require(share.get("share_with") == SECOND_USER, share))
+            lambda: require(share.get("share_with") == second_user, share))
     s.check("read-only share is created with permissions=1",
             lambda: require(share.get("permissions") == 1,
                             f"got permissions={share.get('permissions')!r}"))
@@ -78,10 +78,11 @@ def user_and_public_share_lifecycle(s: Scenario) -> None:
             ))
 
     if recipient is None:
-        s.skip("recipient visibility", "AUDIT_SECOND_PASSWORD not set")
+        s.skip("recipient visibility", "get_share",
+               "no disposable/AUDIT second user credentials available")
     else:
         response = recipient.fetch(
-            f"/remote.php/dav/files/{SECOND_USER}/{folder}/{file_name}")
+            f"/remote.php/dav/files/{second_user}/{folder}/{file_name}")
         s.check("recipient can read the shared file",
                 lambda: require(
                     response.status_code == 200 and response.text == content,
@@ -136,7 +137,7 @@ def user_and_public_share_lifecycle(s: Scenario) -> None:
 
     if recipient is not None:
         response = recipient.fetch(
-            f"/remote.php/dav/files/{SECOND_USER}/{folder}/{file_name}")
+            f"/remote.php/dav/files/{second_user}/{folder}/{file_name}")
         s.check("recipient loses access after the share is deleted",
                 lambda: require(response.status_code in (403, 404),
                                 f"HTTP {response.status_code}"))

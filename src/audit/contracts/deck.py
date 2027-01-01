@@ -183,8 +183,10 @@ def deck_lifecycle(s: Scenario) -> None:
         )
         response.raise_for_status()
         label_id = response.json().get("id")
+        s.own(label_id)
     except Exception as exc:
-        s.skip("create deck label fixture", f"could not create label: {exc}")
+        s.skip("create deck label fixture", "list_deck_labels",
+               f"could not create label fixture: {exc}")
 
     labels = s.call("list labels", "list_deck_labels",
                     {"board_id": board_id, "include_all_fields": True})
@@ -220,7 +222,8 @@ def deck_lifecycle(s: Scenario) -> None:
                     got_card.data.get("labels"),
                 ))
     else:
-        s.skip("deck label checks", "no label fixture available")
+        s.skip("deck label checks", "assign_deck_label",
+               "no label fixture available")
 
     s.call("assign deck user", "assign_deck_user", {
         "board_id": board_id, "stack_id": stack_id, "card_id": card_id,
